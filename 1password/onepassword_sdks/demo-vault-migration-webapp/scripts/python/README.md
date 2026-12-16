@@ -77,6 +77,8 @@ How it matches things up:
 - Built-in groups (Recovery, Team Members, Administrators, Provision Managers, Security and Owners) are never created. They already exist in every account. The Recovery group's access is always skipped because 1Password looks after that itself.
 - It only ever adds permissions. It never takes any away, so it's safe to run more than once.
 
+Some permissions need others alongside them in 1Password Business. For example, `delete_items` needs `edit_items`, `view_and_copy_passwords` and `view_items`, and 1Password refuses a grant that's missing one (see [vault permissions](https://www.1password.dev/cli/vault-permissions/)). If the old account allowed a combination like view, create and delete without edit, the script grants the rest and leaves the permission out, rather than give anyone more access than they had. Each one left out is listed under **Permissions left out**, with what it needs, so you can add it by hand if you want them to have it.
+
 Anything it couldn't do, like a vault, person or group that doesn't exist, or a change that failed, gets a short summary at the end instead of a wall of red errors. The full list is in `logs/recreate_<timestamp>/not_recreated.csv`, and every change it made is in `audit.log` in the same folder. It only exits with 1 if something actually failed. Missing people or vaults on their own don't count.
 
 Always do a `--dry-run` first.

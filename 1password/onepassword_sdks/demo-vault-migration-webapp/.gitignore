@@ -3,3 +3,7 @@ node_modules/
 .env.*
 logs/
 test/
+__pycache__/
+.DS_Store
+# The permission scripts write and read CSVs with real vault, user and group names and emails
+scripts/**/*.csv

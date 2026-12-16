@@ -363,6 +363,7 @@
         <div class="help-text">
           Items with CUSTOM categories will be automatically converted to Login items during migration, preserving all fields and concealed values.
           Personal/Private vaults (Employee vaults) are skipped when using service accounts. Only shared vaults are migrated with "(Migrated)" appended to the name. With desktop auth, personal vault items are migrated to the destination's existing Private vault.
+          Service accounts can't reach the built-in Shared vault, and only see vaults the person who created them can see. To copy the Shared vault, use desktop app sign-in as an Owner.
         </div>
 
         <button type="submit" class="btn btn-primary" id="connectBtn">
@@ -738,6 +739,7 @@
       selectedVaultIds.clear();
       totalItemsToMigrate = 0;
       showSelectedOnly = false;
+      runVaultIds = null;
       document.getElementById('showAllVaultsBtn').style.display = 'none';
       document.getElementById('vaultSearch').value = '';
       const selectAll = document.getElementById('selectAll');
@@ -757,6 +759,9 @@
     }
     
     let showSelectedOnly = false;
+    // The vaults in the migration that's running or just finished. The list keeps showing them after it
+    // finishes, with their results, while their checkboxes are cleared for the next batch.
+    let runVaultIds = null;
 
     function renderVaults() {
       const tbody = document.getElementById('vaultTableBody');
@@ -764,7 +769,7 @@
       let filteredVaults = vaults.filter(v => v.name.toLowerCase().includes(searchTerm) || v.id.toLowerCase().includes(searchTerm));
       
       if (showSelectedOnly) {
-        filteredVaults = filteredVaults.filter(v => selectedVaultIds.has(v.id));
+        filteredVaults = filteredVaults.filter(v => (runVaultIds || selectedVaultIds).has(v.id));
       } else {
         filteredVaults.sort((a, b) => {
           const aSelected = selectedVaultIds.has(a.id) ? 0 : 1;
@@ -823,6 +828,7 @@
 
     function showAllVaults() {
       showSelectedOnly = false;
+      runVaultIds = null;
       document.getElementById('vaultSearch').value = '';
       document.getElementById('showAllVaultsBtn').style.display = 'none';
       renderVaults();
@@ -1004,6 +1010,7 @@
       
       document.getElementById('vaultSearch').value = '';
       showSelectedOnly = true;
+      runVaultIds = new Set(selectedVaultIds);
       document.getElementById('showAllVaultsBtn').style.display = 'inline-flex';
       renderVaults();
       updateSelectionCount();
@@ -1192,6 +1199,10 @@
             showAlert(data.success ? 'success' : 'warning', `${data.success ? '✓' : '⚠️'} ${data.message}`);
           }
           setTimeout(() => { progressContainer.classList.remove('active'); }, 1500);
+          // Start the next batch with nothing selected. Otherwise these vaults stay selected (out of
+          // sight once the list shows everything again) and set off the duplicate-migration warning.
+          selectedVaultIds.clear();
+          renderVaults();
           updateSelectionCount();
         }
       };
@@ -1211,6 +1222,7 @@
         currentMigrationId = null;
         hideRatePause();
         showSelectedOnly = false;
+        runVaultIds = null;
         setMigrateButtonBusy(false);
         showAlert('error', '✗ Migration failed. Please check the logs for details.');
         progressContainer.classList.remove('active');
@@ -1242,6 +1254,7 @@
       document.getElementById('statSourceItemsLabel').textContent = 'Items in this migration';
       vaults.forEach(v => selectedVaultIds.add(v.id));
       showSelectedOnly = true;
+      runVaultIds = new Set(selectedVaultIds);
       renderVaults();
       updateSelectionCount();
 
