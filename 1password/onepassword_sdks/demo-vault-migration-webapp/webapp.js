@@ -121,6 +121,7 @@ class LogManager {
     this.failedItemCount = 0;
     this.failedVaults = [];
     this.vaultSummaries = {};
+    this.tagsAdjustedItems = new Set();
   }
 
   log(level, vaultId, message, metadata = {}) {
@@ -155,6 +156,12 @@ class LogManager {
       });
     }
     this.error(vaultId, `Failed to migrate item [${itemId}] "${itemTitle}": ${error.message}`, { itemId });
+  }
+
+  // An item whose tags had to change for 1Password to accept it. A warning, not a failure.
+  logTagsAdjusted(vaultId, itemId, message) {
+    this.tagsAdjustedItems.add(`${vaultId}/${itemId}`);
+    this.warning(vaultId, message, { itemId });
   }
 
   logFailedVault(vaultId, vaultName, error) {
@@ -203,7 +210,8 @@ class LogManager {
       warnings: this.warningCount,
       vaults: this.vaultIds.size,
       failedItems: this.failedItemCount,
-      failedVaults: this.failedVaults.length
+      failedVaults: this.failedVaults.length,
+      tagsAdjusted: this.tagsAdjustedItems.size
     };
   }
 
@@ -301,9 +309,13 @@ app.use((req, res, next) => {
   }
   next();
 });
+// After an uncaught exception the server's state can't be trusted (a migration could be half
+// written with nothing tracking it), so log it and stop rather than carry on. The log is written
+// synchronously, so it's on disk before the process exits.
 process.on('uncaughtException', (error) => {
-  logger.error(null, `Uncaught Exception: ${error.message}`);
+  logger.error(null, `Uncaught Exception, stopping the server: ${error.message}`);
   console.error('Uncaught Exception:', error);
+  process.exit(1);
 });
 
 process.on('unhandledRejection', (reason, promise) => {
@@ -395,6 +407,28 @@ function redactFieldsForLog(fields) {
   });
 }
 
+
+// An item's structure with no values or titles: field IDs and types, sections, and which fields carry
+// details. Safe to log, and enough to see what an SDK error like "failed to convert to Item" refers to.
+function itemShapeForLog(item) {
+  if (!item) return null;
+  return {
+    category: item.category,
+    sections: (item.sections || []).map(s => s.id),
+    fields: (item.fields || []).map(f => ({
+      id: f.id,
+      type: f.fieldType,
+      section: f.sectionId,
+      ...(f.details ? { details: f.details.type || Object.keys(f.details).join('+') } : {}),
+      ...(f.value ? {} : { empty: true }),
+    })),
+    files: (item.files || []).map(f => ({ fieldId: f.fieldId, section: f.sectionId, bytes: f.content?.length || 0 })),
+    ...(item.document ? { documentBytes: item.document.content?.length || 0 } : {}),
+    websites: (item.websites || []).length,
+    tags: (item.tags || []).length,
+    hasNotes: !!item.notes,
+  };
+}
 
 function redactItemForLog(item) {
   const safe = { ...item };
@@ -640,12 +674,11 @@ function buildCreditCardFields(fields, vaultId = null) {
 
   for (const field of fields) {
     const fieldId = field.id || "unnamed";
-    const newField = {
-      id: fieldId,
-      title: field.title || field.label || "unnamed",
-      fieldType: field.fieldType || sdk.ItemFieldType.Text,
-      value: field.value || "",
-    };
+    // Starts from the same copy as any other item's field, so billing addresses keep the details
+    // the SDK builds them from, and OTPs, SSH keys and references are handled the usual way.
+    // The card's own fields are adjusted below, and the section is decided at the end.
+    const newField = buildMigratedField(field);
+    delete newField.sectionId;
 
     const titleLower = (field.title || '').toLowerCase();
 
@@ -722,6 +755,103 @@ function buildCreditCardFields(fields, vaultId = null) {
   const result = [...builtInFields, ...sectionFields];
 
   return result;
+}
+
+// Characters Unicode normalization leaves alone that have a plain ASCII equivalent.
+const TAG_ASCII = {
+  // curly and low single quotes
+  '‘': "'", '’': "'", '‚': "'", '‛': "'",
+  // curly and low double quotes, and guillemets
+  '“': '"', '”': '"', '„': '"', '‟': '"', '«': '"', '»': '"',
+  // hyphen, non-breaking hyphen, figure dash, en dash, em dash, horizontal bar, minus sign
+  '‐': '-', '‑': '-', '‒': '-', '–': '-', '—': '-', '―': '-', '−': '-',
+  'ß': 'ss', 'ẞ': 'SS', 'æ': 'ae', 'Æ': 'AE', 'œ': 'oe', 'Œ': 'OE', 'ø': 'o', 'Ø': 'O',
+  'đ': 'd', 'Đ': 'D', 'ð': 'd', 'Ð': 'D', 'ł': 'l', 'Ł': 'L', 'þ': 'th', 'Þ': 'Th', 'ı': 'i',
+};
+
+// The nearest plain ASCII for one character ("é" to "e", "–" to "-"), or null if it has none.
+function tagCharToAscii(ch) {
+  const nearest = TAG_ASCII[ch]
+    ?? [...ch.normalize('NFKD').replace(/\p{M}/gu, '')].map(c => TAG_ASCII[c] ?? c).join('');
+  return nearest !== '' && /^[\x20-\x7E]+$/.test(nearest) ? nearest : null;
+}
+
+// Accents written as a separate mark after a letter (Unicode's combining diacritical mark blocks).
+// Other marks, like an emoji's variation selector or a mark in another script, are kept.
+function isCombiningAccent(ch) {
+  const cp = ch.codePointAt(0);
+  return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF)
+    || (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
+// The 1Password apps allow any tag, but the SDK refuses to create an item with a tag that is empty,
+// only spaces or tabs, or not plain ASCII, or with the same tag twice. Each tag is converted to plain
+// ASCII rather than dropped: to the nearest ASCII where there is one ("café" to "cafe"), and otherwise
+// to its Unicode code point ("📶" to "U+1F4F6"), so nothing is lost. Tags that end up the same are
+// merged. "/" is kept, since it nests tags. Only tags that aren't text, or are empty, only spaces or
+// only control characters, are left out. Returns the tags and a description of each change.
+function cleanTagsForSdk(sourceTags) {
+  const sourcesOf = new Map();
+  const events = [];
+  const show = (tag) => JSON.stringify(tag);
+  for (const tag of Array.isArray(sourceTags) ? sourceTags : []) {
+    if (typeof tag !== 'string') {
+      events.push(`a non-text tag (${tag === null ? 'null' : typeof tag}) left out`);
+      continue;
+    }
+    if (tag.trim() === '') {
+      events.push(tag === '' ? 'an empty tag left out' : `${show(tag)} left out (only whitespace)`);
+      continue;
+    }
+    let cleaned = '';
+    let afterAscii = false;
+    for (const ch of tag.normalize('NFC')) {
+      if (/\s/.test(ch)) {
+        cleaned += ' ';
+        afterAscii = false;
+      } else if (/[\x00-\x1F\x7F]/.test(ch) || (afterAscii && isCombiningAccent(ch))) {
+        // a control character, or an accent on a letter already made plain
+      } else {
+        const ascii = tagCharToAscii(ch);
+        cleaned += ascii ?? ` U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')} `;
+        afterAscii = ascii !== null;
+      }
+    }
+    cleaned = cleaned.replace(/ {2,}/g, ' ').trim();
+    if (cleaned === '') {
+      events.push(`${show(tag)} left out (only control characters)`);
+      continue;
+    }
+    if (!sourcesOf.has(cleaned)) {
+      sourcesOf.set(cleaned, []);
+      events.push({ result: cleaned });
+    }
+    sourcesOf.get(cleaned).push(tag);
+  }
+
+  const describeSources = (sources) => [...new Set(sources)].map(s => {
+    const count = sources.filter(t => t === s).length;
+    return count > 1 ? `${show(s)} (${count} times)` : show(s);
+  }).join(', ');
+  const changes = events.map(event => {
+    if (typeof event === 'string') return event;
+    const sources = sourcesOf.get(event.result);
+    if (sources.length > 1) return `${describeSources(sources)} merged into ${show(event.result)}`;
+    return sources[0] === event.result ? null : `${show(sources[0])} became ${show(event.result)}`;
+  }).filter(Boolean);
+
+  const tags = [...sourcesOf.keys()];
+  if (!tags.includes('migrated')) tags.push('migrated');
+  return { tags, changes };
+}
+
+// A new item's tags: the source's, cleaned so 1Password accepts them, plus "migrated".
+function migratedTags(item, vaultId) {
+  const { tags, changes } = cleanTagsForSdk(item.tags);
+  if (changes.length > 0) {
+    logger.logTagsAdjusted(vaultId, item.id, `Tags of "${item.title}" [${item.id}] changed so 1Password accepts them: ${changes.join('; ')}`);
+  }
+  return tags;
 }
 
 function buildCustomAsLogin(item, vaultId) {
@@ -842,7 +972,7 @@ function buildCustomAsLogin(item, vaultId) {
     }
   }
 
-  newItem.tags = item.tags && item.tags.length > 0 ? [...item.tags, 'migrated'] : ['migrated'];
+  newItem.tags = migratedTags(item, vaultId);
 
   if (item.websites && item.websites.length > 0) {
     newItem.websites = item.websites.map(website => ({
@@ -1039,7 +1169,7 @@ function buildNewItem(item, newVaultId, vaultId) {
     }
   }
 
-  newItem.tags = item.tags && item.tags.length > 0 ? [...item.tags, 'migrated'] : ['migrated'];
+  newItem.tags = migratedTags(item, vaultId);
 
   if (item.websites && item.websites.length > 0) {
     newItem.websites = item.websites.map(website => ({
@@ -1659,6 +1789,21 @@ async function writeItemsToVault({ vaultId, vaultName, items, newVaultId, destSD
     }
   };
 
+  // Tags are converted to what the SDK is known to accept. As a last resort, if 1Password still refuses
+  // them, the item is created once more with only the "migrated" tag, rather than not at all.
+  const createAlone = async (entry) => {
+    try {
+      return await destSDK.retry(() => destSDK.client.items.create(entry.newItem), { kind: 'write' });
+    } catch (error) {
+      const hasOtherTags = (entry.newItem.tags || []).some(t => t !== 'migrated');
+      if (error instanceof MigrationCancelledError || !/tags list/i.test(errorMessage(error)) || !hasOtherTags) throw error;
+      const createdItem = await destSDK.retry(() => destSDK.client.items.create({ ...entry.newItem, tags: ['migrated'] }), { kind: 'write' });
+      const leftOff = entry.sourceTags.filter(t => t !== 'migrated').map(t => JSON.stringify(t)).join(', ');
+      logger.logTagsAdjusted(vaultId, entry.sourceId, `"${entry.sourceTitle}" [${entry.sourceId}] was migrated WITHOUT ITS TAGS, because 1Password refused them even after they were converted (${errorMessage(error)}). It has only the "migrated" tag. Every tag left off, as in the source: ${leftOff}`);
+      return createdItem;
+    }
+  };
+
   logger.info(vaultId, `Phase 1: Building item objects...`);
 
   const batchableItems = [];
@@ -1704,7 +1849,7 @@ async function writeItemsToVault({ vaultId, vaultName, items, newVaultId, destSD
       // Attachments, documents and credit cards go in batches too: a batch counts as one write
       // against the rate limit however many items it holds.
       const bytes = binaryBytes(newItem);
-      const entry = { sourceId: item.id, sourceTitle: item.title, newItem, refFields, bytes, unreadFiles: item.unreadFiles || [] };
+      const entry = { sourceId: item.id, sourceTitle: item.title, newItem, refFields, bytes, unreadFiles: item.unreadFiles || [], sourceTags: item.tags || [] };
 
       if (bytes > BATCH_MAX_BYTES) {
         individualItems.push(entry);
@@ -1834,7 +1979,7 @@ async function writeItemsToVault({ vaultId, vaultName, items, newVaultId, destSD
     }
 
     try {
-      const createdItem = await destSDK.retry(() => destSDK.client.items.create(entry.newItem), { kind: 'write' });
+      const createdItem = await createAlone(entry);
       recordSuccess(entry, createdItem, batchError ? 'Created on its own, after its batch failed,' : 'Created');
     } catch (error) {
       if (error instanceof MigrationCancelledError) throw error;
@@ -1842,6 +1987,9 @@ async function writeItemsToVault({ vaultId, vaultName, items, newVaultId, destSD
         logger.error(vaultId, `[DEBUG] Individual create FAILED for "${entry.sourceTitle}" [${entry.sourceId}]: ${formatErrorForLog(error)}`);
       }
       recordFailure(entry.sourceId, entry.sourceTitle, error);
+      // Errors like "failed to convert to Item" don't say which part was the problem, so log how the
+      // item is built (no values) to work out the cause without having to see the item.
+      logger.info(vaultId, `How "${entry.sourceTitle}" [${entry.sourceId}] is built: ${JSON.stringify(itemShapeForLog(entry.newItem))}`, { itemId: entry.sourceId });
     }
     entry.newItem = null;
 
@@ -1960,46 +2108,6 @@ async function destVaultItemCount(vaultId, destSDK, expected) {
   return getVaultItemCount(vaultId, destSDK, { skipArchived: true });
 }
 
-app.post('/migration/migrate-vault', async (req, res) => {
-  const { vaultId, vaultName, sourceToken, destToken, authMode, sourceAccountName, destAccountName } = req.body;
-
-  if (!vaultId || !vaultName) {
-    return res.status(400).json({ success: false, message: 'Vault ID and vault name are required' });
-  }
-
-  try {
-    const sourceSDK = createSDKInstance(authMode, sourceToken, sourceAccountName);
-    await sourceSDK.initializeClient();
-    const destSDK = createSDKInstance(authMode, destToken, destAccountName);
-    await destSDK.initializeClient();
-
-    const opSource = authMode === 'desktop' ? { account: sourceAccountName } : { token: sourceToken };
-    const opDest = authMode === 'desktop' ? { account: destAccountName } : { token: destToken };
-
-    let sourceData;
-    try {
-      sourceData = await readSourceVault(vaultId, sourceSDK, opSource);
-    } catch (error) {
-      throw new Error(`Item listing failed: ${error.message}`);
-    }
-
-    const result = await migrateVault({ vaultId, vaultName, sourceData, destSDK, destOpAuth: opDest, isCancelled: () => isMigrationCancelled });
-    const { itemsLength, failures, sourceItemCount, destItemCount, successCount, failureCount } = result;
-    const success = failureCount === 0 && sourceItemCount === destItemCount;
-
-    res.json({
-      success,
-      message: success
-        ? `Successfully migrated vault "${vaultName}" with ${itemsLength} items`
-        : `Vault "${vaultName}" migration completed with ${failureCount} failures out of ${itemsLength} items`,
-      failures,
-      stats: { successCount, failureCount, sourceItemCount, destItemCount }
-    });
-  } catch (error) {
-    logger.error(vaultId, `Migration endpoint failed: ${error.message}`);
-    res.status(500).json({ success: false, message: `Failed to migrate vault: ${error.message}` });
-  }
-});
 function createSDKInstance(authMode, token, accountName) {
   if (authMode === 'desktop') {
     return new OnePasswordSDK({ authMode: 'desktop', accountName });
@@ -2365,6 +2473,7 @@ Warnings: ${summary.warnings}
 Vaults Processed: ${summary.vaults}
 Failed Vaults: ${summary.failedVaults}
 Failed Items: ${summary.failedItems}
+Items With Adjusted Tags: ${summary.tagsAdjusted}
 
 ${'='.repeat(80)}
 

@@ -174,19 +174,19 @@
     <p class="subtitle">Securely migrate your 1Password vaults between accounts with comprehensive logging and error handling</p>
     
     <div class="auth-selection">
-      <h2>How are you running this tool?</h2>
+      <h2>How will you sign in?</h2>
       <div class="auth-cards">
         <div class="auth-card" id="cardDocker" onclick="selectPath('docker')">
-          <span class="auth-card-icon">🐳</span>
-          <h3>Docker</h3>
-          <p>Running in a Docker container. You'll enter service account tokens manually in the browser</p>
-          <span class="badge badge-docker">Manual Token Entry</span>
+          <span class="auth-card-icon">🔑</span>
+          <h3>Enter tokens in the browser</h3>
+          <p>Paste service account tokens on the next page. Use this with Docker, or with Node.js when you don't have a <code>.env</code> file</p>
+          <span class="badge badge-docker">Docker or Node.js</span>
         </div>
         <div class="auth-card" id="cardLocal" onclick="selectPath('local')">
           <span class="auth-card-icon">💻</span>
-          <h3>Local Node.js</h3>
-          <p>Running <code>node webapp.js</code> directly, with credentials loaded securely from a <code>.env</code> file via 1Password Environments</p>
-          <span class="badge badge-local">Secure .env</span>
+          <h3>Load from a .env file</h3>
+          <p>Running with Node.js and a <code>.env</code> file from 1Password Environments, holding service account tokens or account names for desktop app sign-in</p>
+          <span class="badge badge-local">Node.js only</span>
         </div>
       </div>
     </div>
@@ -194,17 +194,19 @@
     <div class="env-status" id="envStatus"></div>
 
     <div class="detail-panel detail-docker" id="panelDocker">
-      <h4>🐳 Docker: Manual Token Entry</h4>
-      <p>You'll enter your source and destination service account tokens in the browser after the app loads. Tokens are held in the browser session only.</p>
+      <h4>🔑 Enter tokens in the browser</h4>
+      <p>You'll enter your source and destination service account tokens on the next page. Tokens are held in the browser session only.</p>
       <ul>
-        <li>Create service account tokens in 1Password → Integrations → Service Accounts</li>
-        <li>Tokens need vault access for both source and destination accounts</li>
-        <li>The 1Password CLI (<code>op</code>) is installed in the container for vault creation</li>
+        <li>Create service account tokens on 1Password.com: Developer → Directory → Other (under Infrastructure Secrets Management) → Create a Service Account</li>
+        <li>The source token needs read access to the vaults you're migrating. The destination token needs permission to create vaults</li>
+        <li>A service account can only be given vaults the person creating it can see. If Administrators can't see some vaults, an Owner who can see them needs to create the source token</li>
+        <li>Service accounts can't reach Private vaults or the built-in Shared vault. To copy the Shared vault, sign in with the desktop app as an Owner (the <code>.env</code> option)</li>
+        <li>The 1Password CLI (<code>op</code>) needs to be installed. It's already in the Docker image</li>
       </ul>
     </div>
 
     <div class="detail-panel detail-local" id="panelLocal">
-      <h4>💻 Local Node.js: Choose your auth method</h4>
+      <h4>💻 .env file: choose how to sign in</h4>
       <p>Both options use a <code>.env</code> file managed by <a href="https://developer.1password.com/docs/environments/" target="_blank" style="color: var(--accent-success);">1Password Environments</a>. When the app starts and reads the file, 1Password prompts you to authorize. Secrets stay in memory only, never on disk.</p>
 
       <div class="env-sub-option" id="subServiceAccount" onclick="selectSubOption('service-account')">
@@ -217,7 +219,7 @@ DEST_TOKEN=ops_xxxxxxxxxxxxxxxxxxxx</pre>
 
       <div class="env-sub-option" id="subDesktop" onclick="selectSubOption('desktop')">
         <h5>🖥️ Desktop App Auth</h5>
-        <p>Your <code>.env</code> contains account names. The 1Password desktop app and CLI handle authentication</p>
+        <p>Your <code>.env</code> contains account names. The 1Password desktop app and CLI handle authentication. Use this for the built-in Shared vault, which service accounts can't reach</p>
       </div>
       <pre id="preDesktop" style="display: none;">AUTH_MODE=desktop
 SOURCE_ACCOUNT=My Old Team
@@ -225,12 +227,12 @@ DEST_ACCOUNT=My New Team</pre>
 
       <div id="desktopReqs" style="display: none; margin-top: 1rem; padding: 0.75rem 1rem; background: rgba(212, 165, 116, 0.08); border: 1px solid rgba(212, 165, 116, 0.25); border-radius: 8px; font-size: 0.85rem; color: var(--text-secondary);">
         <strong style="color: var(--accent-warning);">Desktop Auth requires:</strong> 1Password desktop app running with app integration enabled, plus the CLI (<code>op</code>) for vault creation.
-        Personal/Private vaults (Employee vaults) are skipped. Only shared vaults are migrated with "(Migrated)" appended.
+        You can migrate any vault you can see in the app, including the built-in Shared vault, without needing edit or delete access to it. Shared vaults are created with "(Migrated)" appended, and Private vault items go to your Private vault in the destination.
       </div>
     </div>
 
     <button class="cta-button" id="startBtn" onclick="startMigration()" disabled>
-      <span>Select how you're running the tool</span>
+      <span>Choose how to sign in</span>
       <span>→</span>
     </button>
 
@@ -280,7 +282,7 @@ DEST_ACCOUNT=My New Team</pre>
           el.innerHTML = '<span>⚠️</span><span>.env found but incomplete. Check that all required variables are set.</span>' + reloadBtn;
         } else {
           el.className = 'env-status visible not-found';
-          el.innerHTML = '<span>○</span><span>No .env file detected. Create one and click reload, or use Docker with manual tokens.</span>' + reloadBtn;
+          el.innerHTML = '<span>○</span><span>No .env file detected. Create one and click reload, or choose Enter tokens in the browser.</span>' + reloadBtn;
         }
       } catch (e) {
         
@@ -342,21 +344,19 @@ DEST_ACCOUNT=My New Team</pre>
 
       if (selectedPath === 'docker') {
         btn.disabled = false;
-        btn.innerHTML = '<span>Continue with Docker</span><span>→</span>';
+        btn.innerHTML = '<span>Continue and enter tokens</span><span>→</span>';
       } else if (selectedPath === 'local' && envReady) {
         btn.disabled = false;
         const label = envData.authMode === 'desktop' ? 'Desktop Auth' : 'Service Account';
         btn.innerHTML = '<span>Continue with ' + label + '</span><span>→</span>';
-      } else if (selectedPath === 'local' && selectedSubOption) {
-        btn.disabled = false;
-        const label = selectedSubOption === 'desktop' ? 'Desktop Auth' : 'Service Account .env';
-        btn.innerHTML = '<span>Continue with ' + label + '</span><span>→</span>';
       } else if (selectedPath === 'local') {
+        // Without a loaded .env there's nothing to connect with, so don't send people on to a page that
+        // can only fail. The examples above show what to put in the file.
         btn.disabled = true;
-        btn.innerHTML = '<span>Select an auth method above</span><span>→</span>';
+        btn.innerHTML = '<span>Add a .env file, then click Reload</span><span>→</span>';
       } else {
         btn.disabled = true;
-        btn.innerHTML = '<span>Select how you\'re running the tool</span><span>→</span>';
+        btn.innerHTML = '<span>Choose how to sign in</span><span>→</span>';
       }
     }
 

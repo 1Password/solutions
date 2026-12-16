@@ -70,6 +70,29 @@ $NamesShown = 3
 $MigratedSuffix = "(Migrated)"
 $BuiltInGroups = @("recovery", "team members", "administrators", "provision managers", "security", "owners")
 $SkippedGroups = @("recovery")
+
+# What each 1Password Business permission needs alongside it (https://www.1password.dev/cli/vault-permissions/).
+# A grant missing one is refused, so a combination another account allowed, like delete_items without
+# edit_items, can't be copied as is.
+$PermissionDependencies = @{
+    "create_items"            = @("view_items")
+    "view_and_copy_passwords" = @("view_items")
+    "edit_items"              = @("view_and_copy_passwords", "view_items")
+    "archive_items"           = @("edit_items", "view_and_copy_passwords", "view_items")
+    "delete_items"            = @("edit_items", "view_and_copy_passwords", "view_items")
+    "view_item_history"       = @("view_and_copy_passwords", "view_items")
+    "import_items"            = @("create_items", "view_items")
+    "export_items"            = @("view_item_history", "view_and_copy_passwords", "view_items")
+    "copy_and_share_items"    = @("view_item_history", "view_and_copy_passwords", "view_items")
+    "print_items"             = @("view_item_history", "view_and_copy_passwords", "view_items")
+}
+# The broader permissions and the granular ones they include
+$PermissionGroups = @{
+    "allow_viewing"  = @("view_items", "view_and_copy_passwords", "view_item_history")
+    "allow_editing"  = @("create_items", "edit_items", "archive_items", "delete_items", "import_items",
+                         "export_items", "copy_and_share_items", "print_items")
+    "allow_managing" = @("manage_vault")
+}
 $RequiredColumns = @("vaultName", "userName", "groupName", "email", "assignment", "permissions")
 
 $OpConfig = @{
@@ -330,6 +353,44 @@ function New-Issue {
 }
 
 
+# Leaves out any permission whose dependencies aren't all in the list, rather than granting more than
+# the source had. Returns the permissions to grant, and what was left out with what it needs.
+function Remove-MissingDependencies {
+    param([string[]]$Perms)
+    $kept = [System.Collections.Generic.SortedSet[string]]::new([string[]]@($Perms))
+    $leftOut = [ordered]@{}
+    do {   # leaving one out can break another that depended on it
+        $changed = $false
+        $have = [System.Collections.Generic.HashSet[string]]::new([string[]]@($kept))
+        foreach ($broad in @($kept | Where-Object { $PermissionGroups.ContainsKey($_) })) {
+            foreach ($p in $PermissionGroups[$broad]) { [void]$have.Add($p) }
+        }
+        foreach ($perm in @($kept)) {
+            $missing = @($PermissionDependencies[$perm] | Where-Object { $_ -and -not $have.Contains($_) } | Sort-Object)
+            if ($missing.Count) {
+                [void]$kept.Remove($perm)
+                $leftOut[$perm] = $missing
+                $changed = $true
+            }
+        }
+    } while ($changed)
+    return [pscustomobject]@{ Kept = @($kept); LeftOut = $leftOut }
+}
+
+
+# The permissions that can be granted, noting any left out in the report
+function Select-GrantablePermissions {
+    param([string[]]$Perms, [string]$VaultName, [string]$Kind, [string]$Name, $Issues)
+    $fit = Remove-MissingDependencies $Perms
+    if ($fit.LeftOut.Count) {
+        $why = (@($fit.LeftOut.Keys | Sort-Object | ForEach-Object { "$_ needs $($fit.LeftOut[$_] -join ', ')" }) -join "; ") +
+            ", which the source didn't have. Granted the rest. Add these by hand if they should have them"
+        $Issues.Add((New-Issue "permission" $VaultName $Kind $Name @($fit.LeftOut.Keys | Sort-Object) $why))
+    }
+    return ,@($fit.Kept)
+}
+
+
 # Builds one grant to make
 function New-Task {
     param([string]$Kind, $Vault, [string]$Name, $Id, [string[]]$Perms)
@@ -356,20 +417,27 @@ function Get-Plan {
         foreach ($u in $assigned.Users.GetEnumerator()) {
             $user = $Destination.Users[$u.Key]
             if (-not $user) { $issues.Add((New-Issue "user" $vaultName "user" $u.Key $u.Value "user not found")); continue }
-            $tasks.Add((New-Task "user" $match.Vault $u.Key $user.id $u.Value))
+            $perms = Select-GrantablePermissions $u.Value $vaultName "user" $u.Key $issues
+            if (-not $perms.Count) { continue }
+            $tasks.Add((New-Task "user" $match.Vault $u.Key $user.id $perms))
         }
 
         foreach ($g in $assigned.Groups.GetEnumerator()) {
             $key = $g.Key.ToLower()
+            $perms = $g.Value
+            if ($key -notin $SkippedGroups) {
+                $perms = Select-GrantablePermissions $g.Value $vaultName "group" $g.Key $issues
+                if (-not $perms.Count) { continue }
+            }
             if ($key -in $SkippedGroups) {
                 $issues.Add((New-Issue "skipped" $vaultName "group" $g.Key $g.Value "managed by 1Password, skipped"))
             } elseif ($Destination.Groups.ContainsKey($key)) {
-                $tasks.Add((New-Task "group" $match.Vault $g.Key $Destination.Groups[$key].id $g.Value))
+                $tasks.Add((New-Task "group" $match.Vault $g.Key $Destination.Groups[$key].id $perms))
             } elseif ($key -in $BuiltInGroups -or -not $Create) {
                 $issues.Add((New-Issue "group" $vaultName "group" $g.Key $g.Value "group not found"))
             } else {
                 [void]$toCreate.Add($g.Key)
-                $tasks.Add((New-Task "group" $match.Vault $g.Key $null $g.Value))
+                $tasks.Add((New-Task "group" $match.Vault $g.Key $null $perms))
             }
         }
     }
@@ -521,6 +589,7 @@ function Show-Issues {
         @("user", "Users not found", { $_.name }, $Yellow),
         @("group", "Groups not found", { $_.name }, $Yellow),
         @("failed", "Failed", { if ($_.vault) { "$($_.vault) / $($_.name)" } else { $_.name } }, $Red),
+        @("permission", "Permissions left out", { "$($_.vault) / $($_.name)" }, $Yellow),
         @("skipped", "Skipped (Recovery)", { $_.vault }, $Dim)
     )
     foreach ($row in $rows) {
@@ -537,7 +606,8 @@ function Show-Issues {
 function Show-Summary {
     param([int]$Granted, [int]$Created, $Issues)
     $failed = @($Issues | Where-Object { $_.category -eq "failed" }).Count
-    $notPossible = @($Issues | Where-Object { $_.category -notin @("failed", "skipped") }).Count
+    $leftOut = @($Issues | Where-Object { $_.category -eq "permission" }).Count
+    $notPossible = @($Issues | Where-Object { $_.category -notin @("failed", "skipped", "permission") }).Count
     $took = ((Get-Date) - $RunStarted).TotalSeconds
 
     Write-Heading "Summary"
@@ -546,10 +616,11 @@ function Show-Summary {
         Write-Host ("  $Green✓$Reset {0,-26}{1,5}" -f $(if ($DryRun) { "Groups to create" } else { "Groups created" }), $Created)
     }
     Write-Host ("  $(if ($notPossible) { $Yellow } else { $Dim })!$Reset {0,-26}{1,5}" -f "Missing in this account", $notPossible)
+    if ($leftOut) { Write-Host ("  $Yellow!$Reset {0,-26}{1,5}" -f "Permissions left out", $leftOut) }
     Write-Host ("  $(if ($failed) { $Red } else { $Dim })✗$Reset {0,-26}{1,5}" -f "Failed", $failed)
     Write-Host ("  ${Dim}Took {0:N1}s$Reset" -f $took)
     Add-Content -Path $AuditPath -Encoding utf8 -Value @("",
-        ("Finished   $Granted assigned, $Created group(s) created, $notPossible missing, $failed failed, took {0:N1}s" -f $took))
+        ("Finished   $Granted assigned, $Created group(s) created, $notPossible missing, $leftOut with permissions left out, $failed failed, took {0:N1}s" -f $took))
 
     $folder = [System.IO.Path]::GetRelativePath((Get-Location).Path, $LogsDir)
     Write-Heading "Logs"

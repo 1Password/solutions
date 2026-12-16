@@ -66,6 +66,29 @@ NAMES_SHOWN = 3
 MIGRATED_SUFFIX = "(Migrated)"
 BUILT_IN_GROUPS = {"recovery", "team members", "administrators", "provision managers", "security", "owners"}
 SKIPPED_GROUPS = {"recovery"}
+
+# What each 1Password Business permission needs alongside it (https://www.1password.dev/cli/vault-permissions/).
+# A grant missing one is refused, so a combination another account allowed, like delete_items without
+# edit_items, can't be copied as is.
+PERMISSION_DEPENDENCIES = {
+    "create_items": {"view_items"},
+    "view_and_copy_passwords": {"view_items"},
+    "edit_items": {"view_and_copy_passwords", "view_items"},
+    "archive_items": {"edit_items", "view_and_copy_passwords", "view_items"},
+    "delete_items": {"edit_items", "view_and_copy_passwords", "view_items"},
+    "view_item_history": {"view_and_copy_passwords", "view_items"},
+    "import_items": {"create_items", "view_items"},
+    "export_items": {"view_item_history", "view_and_copy_passwords", "view_items"},
+    "copy_and_share_items": {"view_item_history", "view_and_copy_passwords", "view_items"},
+    "print_items": {"view_item_history", "view_and_copy_passwords", "view_items"},
+}
+# The broader permissions and the granular ones they include
+PERMISSION_GROUPS = {
+    "allow_viewing": {"view_items", "view_and_copy_passwords", "view_item_history"},
+    "allow_editing": {"create_items", "edit_items", "archive_items", "delete_items", "import_items",
+                      "export_items", "copy_and_share_items", "print_items"},
+    "allow_managing": {"manage_vault"},
+}
 REQUIRED_COLUMNS = {"vaultName", "userName", "groupName", "email", "assignment", "permissions"}
 
 PERMANENT_ERRORS = [
@@ -200,6 +223,31 @@ def parse_permissions(text: str) -> list:
     return sorted({p.strip() for p in value if p and p.strip()})
 
 
+# Leaves out any permission whose dependencies aren't all in the list, rather than granting more
+# than the source had. Returns the permissions to grant, and what was left out with what it needs.
+def without_missing_dependencies(perms: list) -> tuple:
+    kept = set(perms)
+    left_out = {}
+    changed = True
+    while changed:   # leaving one out can break another that depended on it
+        changed = False
+        have = set(kept)
+        for broad in kept & PERMISSION_GROUPS.keys():
+            have |= PERMISSION_GROUPS[broad]
+        for perm in sorted(kept):
+            missing = PERMISSION_DEPENDENCIES.get(perm, set()) - have
+            if missing:
+                kept.discard(perm)
+                left_out[perm] = sorted(missing)
+                changed = True
+    return sorted(kept), left_out
+
+
+def describe_left_out(left_out: dict) -> str:
+    return "; ".join(f"{perm} needs {', '.join(needs)}" for perm, needs in sorted(left_out.items())) + \
+        ", which the source didn't have. Granted the rest. Add these by hand if they should have them"
+
+
 # Drops "(Migrated)" from the end of a vault name so source and destination names line up
 def base_name(name: str) -> str:
     name = name.strip()
@@ -275,6 +323,14 @@ def match_vault(name: str, vault_index: dict) -> tuple:
     return candidates[0], ""
 
 
+# The permissions that can be granted, noting any left out in the report
+def fit_permissions(perms: list, vault_name: str, kind: str, name: str, issues: list) -> list:
+    kept, left_out = without_missing_dependencies(perms)
+    if left_out:
+        issues.append(make_issue("permission", vault_name, kind, name, sorted(left_out), describe_left_out(left_out)))
+    return kept
+
+
 # Works out every grant to make, every group to create, and everything that can't be done
 def plan(source: dict, members: dict, vault_index: dict, user_index: dict, group_index: dict,
          create_groups: bool) -> tuple:
@@ -294,10 +350,17 @@ def plan(source: dict, members: dict, vault_index: dict, user_index: dict, group
             if not user:
                 issues.append(make_issue("user", vault_name, "user", email, perms, "user not found"))
                 continue
+            perms = fit_permissions(perms, vault_name, "user", email, issues)
+            if not perms:
+                continue
             tasks.append({"kind": "user", "vault": vault, "name": email, "id": user["id"], "perms": perms})
 
         for group, perms in assigned["groups"].items():
             key = group.lower()
+            if key not in SKIPPED_GROUPS:
+                perms = fit_permissions(perms, vault_name, "group", group, issues)
+                if not perms:
+                    continue
             if key in SKIPPED_GROUPS:
                 issues.append(make_issue("skipped", vault_name, "group", group, perms, "managed by 1Password, skipped"))
             elif key in group_index:
@@ -434,6 +497,7 @@ def show_issues(issues: list) -> None:
         ("user", "Users not found", lambda i: i["name"], YELLOW),
         ("group", "Groups not found", lambda i: i["name"], YELLOW),
         ("failed", "Failed", lambda i: f"{i['vault']} / {i['name']}" if i["vault"] else i["name"], RED),
+        ("permission", "Permissions left out", lambda i: f"{i['vault']} / {i['name']}", YELLOW),
         ("skipped", "Skipped (Recovery)", lambda i: i["vault"], DIM),
     ]
     for category, label, name_of, color in rows:
@@ -447,17 +511,20 @@ def show_issues(issues: list) -> None:
 # Prints the totals and where the logs went
 def summary(granted: int, created: int, issues: list, dry_run: bool) -> int:
     failed = sum(1 for i in issues if i["category"] == "failed")
-    not_possible = sum(1 for i in issues if i["category"] not in ("failed", "skipped"))
+    left_out = sum(1 for i in issues if i["category"] == "permission")
+    not_possible = sum(1 for i in issues if i["category"] not in ("failed", "skipped", "permission"))
     took = (datetime.now() - _run_started).total_seconds()
     heading("Summary")
     print(f"  {GREEN}✓{RESET} {'Would assign' if dry_run else 'Assigned':<26}{granted:>5}")
     if created:
         print(f"  {GREEN}✓{RESET} {'Groups to create' if dry_run else 'Groups created':<26}{created:>5}")
     print(f"  {YELLOW if not_possible else DIM}!{RESET} {'Missing in this account':<26}{not_possible:>5}")
+    if left_out:
+        print(f"  {YELLOW}!{RESET} {'Permissions left out':<26}{left_out:>5}")
     print(f"  {RED if failed else DIM}✗{RESET} {'Failed':<26}{failed:>5}")
     print(f"  {DIM}Took {took:.1f}s{RESET}")
     with _audit_path.open("a", encoding="utf-8") as f:
-        f.write(f"\nFinished   {granted} assigned, {created} group(s) created, {not_possible} missing, "
+        f.write(f"\nFinished   {granted} assigned, {created} group(s) created, {not_possible} missing, {left_out} with permissions left out, "
                 f"{failed} failed, took {took:.1f}s\n")
 
     try:

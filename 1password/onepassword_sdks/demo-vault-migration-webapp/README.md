@@ -19,6 +19,32 @@ The tool provides a browser-based interface to:
   - **Source**: read access to vaults and items
   - **Destination**: permission to create vaults and items
 
+## Before you start: vault access
+
+Check what the source service account will be able to see before you migrate. Vaults it can't see are left out without an error.
+
+- **A service account only gets vaults its creator can see.** Whoever [creates a service account](https://www.1password.dev/service-accounts/get-started) can [only give it vaults they have access to](https://www.1password.dev/service-accounts/security). In many accounts Administrators can manage some vaults without seeing their items, and other vaults not at all, so an Administrator's service account misses those vaults. Signing in with the desktop app has the same limit. Have an Owner who can see every vault create the source service account, or grant access to the missing vaults first.
+- **Private vaults and the built-in Shared vault aren't available to service accounts** (see the limitations in [Get started with service accounts](https://www.1password.dev/service-accounts/get-started)). To copy the built-in Shared vault, use [desktop app sign-in](#desktop-app-sign-in) as an Owner. It reads the vault and copies its items, so it doesn't need edit or delete access and works with a read-only lockdown in place. Moving the items into a new vault by hand also works, but needs edit and delete on the Shared vault.
+- **List every vault before you start**, so you can check the migration missed nothing. `op vault list` on its own only shows vaults you can see items in. To include the ones you can only manage, run it as an Owner or Administrator with:
+
+  ```bash
+  op vault list --permission manage_vault
+  ```
+
+  Compare the count with the vault list in the tool. If they differ, the source service account can't see some vaults.
+
+## Desktop app sign-in
+
+Instead of service accounts, the tool can sign in through the 1Password desktop app as you, using the access you have. It runs with Node.js only (not Docker), with a `.env` file like this:
+
+```
+AUTH_MODE=desktop
+SOURCE_ACCOUNT=My Old Company
+DEST_ACCOUNT=My New Company
+```
+
+The desktop app needs to be running with [app integration](https://www.1password.dev/sdks/desktop-app-integrations/) turned on, and the `op` CLI installed. Private vault items are copied into your Private vault in the destination. There are no service account rate limits, but the app may ask you to approve access.
+
 ## Quick start
 
 ```bash
@@ -92,7 +118,7 @@ Migration runs in three phases per vault:
 - Sections (preserved in original order)
 - File attachments (binary content)
 - Document content
-- Tags
+- Tags, plus a `migrated` tag (see [Limitations](#limitations) for tags the SDK refuses)
 - Website URLs with autofill behavior
 - Notes
 
@@ -140,11 +166,13 @@ Migration runs in three phases per vault:
 - **Custom category items** are converted to Login items. Fields and sections are preserved but the category changes
 - **Vault names** are appended with "(Migrated)" in the destination account
 - **Reference fields** are only remapped within the same vault. Cross-vault references will not resolve
+- **Tags** are converted to what the SDK accepts. The 1Password apps allow any tag, but the SDK refuses to create an item with a tag that isn't plain ASCII or appears twice. Accented letters, curly quotes and dashes become their plain ASCII equivalent (`café` becomes `cafe`), and any other character becomes its Unicode code point (`Wi‑Fi 📶` becomes `Wi-Fi U+1F4F6`, `東京` becomes `U+6771 U+4EAC`), so no tag is lost. Tags that end up the same are merged into one, and only empty tags are left out. Each change is logged as a warning for that item, and the item still migrates. If 1Password refuses an item's tags anyway, the item is created with only the `migrated` tag and every tag left off is logged
 - The self-signed certificate is suitable for local use only
 
 ## Troubleshooting
 
 - **Docker not starting**: Ensure Docker is installed and the daemon is running
+- **Some vaults are missing from the list**: The source service account can't see them. See [Before you start: vault access](#before-you-start-vault-access)
 - **Connection failures**: Verify service account tokens are valid with correct permissions (read for source, create for destination)
 - **SSL warnings**: Expected with the self-signed certificate. Accept the warning for `localhost`
 - **Paused for rate limits**: Expected for large migrations. Wait for the countdown and click Resume. If the countdown is many hours, the account's daily limit has been reached
